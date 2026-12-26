@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="tr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meme Kamera</title>
+<style>body{margin:0;background:#111;color:#fff;font:18px sans-serif;text-align:center}
+canvas{width:100%;max-height:80vh;object-fit:contain;transform:scaleX(-1)}
+button{font-size:22px;padding:14px 28px;margin:16px}p{margin:8px}</style>
+<button id="go">Kamerayı aç</button><p id="info"></p><canvas id="c"></canvas>
+<script type="module">
+import { FaceLandmarker, HandLandmarker, PoseLandmarker } from './vision_bundle.mjs';
+import { headFrame, findHands, classify } from './classify.js';
+import './memes.js';
+const ctx = c.getContext('2d'), video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+const imgs = {};
+for (const m of MEMES) { imgs[m.id] = new Image(); imgs[m.id].src = m.file; }
+let face, hand, pose, box, goal, candidate, since = 0, active, seen = 0, last = 0;
+
+async function load() {
+  const files = { wasmLoaderPath: './vision_wasm_internal.js', wasmBinaryPath: './vision_wasm_internal.wasm' };
+  const base = n => ({ baseOptions: { modelAssetPath: `./${n}.task`, delegate: 'CPU' }, runningMode: 'VIDEO' });
+  face = await FaceLandmarker.createFromOptions(files, { ...base('face_landmarker'), numFaces: 1, outputFaceBlendshapes: true });
+  hand = await HandLandmarker.createFromOptions(files, { ...base('hand_landmarker'), numHands: 2, minHandDetectionConfidence: 0.35, minHandPresenceConfidence: 0.35 });
+  pose = await PoseLandmarker.createFromOptions(files, base('pose_landmarker_lite'));
+}
+
+const small = document.createElement('canvas'), sctx = small.getContext('2d');
+function detect(now) {
+  const w = small.width = Math.min(640, video.videoWidth);
+  const h = small.height = Math.round(w * video.videoHeight / video.videoWidth);
+  sctx.drawImage(video, 0, 0, w, h);
+  const px = l => l && l.map(p => ({ x: p.x * w, y: p.y * h, visibility: p.visibility }));
+  const f = face.detectForVideo(small, now);
+  const poses = px(pose.detectForVideo(small, now).landmarks[0]);
+  const head = headFrame(px(f.faceLandmarks[0]), poses);
+  if (!head) return null;
+  const palms = hand.detectForVideo(small, now).landmarks.map(px);
+  const s = Object.fromEntries((f.faceBlendshapes[0]?.categories || []).map(x => [x.categoryName, x.score]));
+  const { list, arms } = findHands(head, palms, poses);
+  goal = { x: head.c.x / w, y: head.c.y / h, u: head.u / h };
+  return classify(head, list, arms, ((s.mouthSmileLeft || 0) + (s.mouthSmileRight || 0)) / 2);
+}
+
+function loop() {
+  const now = performance.now(), W = video.videoWidth, H = video.videoHeight;
+  if (W) {
+    if (now - last > 100) {
+      last = now;
+      const label = detect(now);
+      if (label !== candidate) { candidate = label; since = now; }
+      if (label && now - since >= 250) active = label;
+      if (label && label === active) seen = now;
+      if (now - seen > 450) active = null;
+    }
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    ctx.drawImage(video, 0, 0);
+    const img = imgs[active];
+    if (img?.naturalWidth && goal) {
+      box ||= { ...goal };
+      for (const k in box) box[k] += (goal[k] - box[k]) * 0.3;
+      const s = 1.9 * box.u * H / img.naturalHeight, w = img.naturalWidth * s, h = img.naturalHeight * s;
+      ctx.save();
+      ctx.translate(box.x * W, (box.y - box.u * 0.06) * H);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, -w / 2, -h / 2, w, h);
+      ctx.restore();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+go.onclick = async () => {
+  go.disabled = true;
+  try {
+    info.textContent = 'Yükleniyor, biraz bekle…';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+    await video.play();
+    await load();
+    go.hidden = true;
+    info.textContent = 'Hazır! Gülümse ya da iki elinle başını tut.';
+    loop();
+  } catch (e) {
+    info.textContent = 'Hata: ' + (e.message || e);
+    go.disabled = false;
+  }
+};
+</script></html>
